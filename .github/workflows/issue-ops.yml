@@ -1,0 +1,105 @@
+name: IssueOps — Deploy Command
+
+on:
+  issue_comment:
+    types: [created]
+
+permissions: {}
+
+jobs:
+  parse:
+    if: github.event.issue.pull_request && startsWith(github.event.comment.body, '/deploy')
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: read
+      issues: write
+    outputs:
+      environment: ${{ steps.cmd.outputs.environment }}
+      sha: ${{ steps.cmd.outputs.sha }}
+    steps:
+      - name: Check permissions
+        uses: actions/github-script@v9
+        with:
+          script: |
+            const login = context.payload.comment.user.login;
+            const { data } = await github.rest.repos.getCollaboratorPermissionLevel({
+              ...context.repo,
+              username: login,
+            });
+            if (!['admin', 'write'].includes(data.permission)) {
+              core.setFailed(`${login} has '${data.permission}' permission, 'write' is required`);
+            }
+
+      - name: Parse command
+        id: cmd
+        uses: actions/github-script@v9
+        with:
+          script: |
+            const m = context.payload.comment.body.trim()
+              .match(/^\/deploy\s+(staging|production)\s+([0-9a-f]{7,40})$/);
+            if (!m) return core.setFailed('Usage: /deploy <staging|production> <sha>');
+            const [, environment, requested] = m;
+
+            const { data: pr } = await github.rest.pulls.get({
+              ...context.repo,
+              pull_number: context.issue.number,
+            });
+            if (pr.head.repo.full_name !== `${context.repo.owner}/${context.repo.repo}`) {
+              return core.setFailed('Deploying pull requests from forks is not allowed');
+            }
+            if (!pr.head.sha.startsWith(requested)) {
+              return core.setFailed(`PR head is ${pr.head.sha.slice(0, 7)}, not ${requested}. Review the new commits and re-issue the command.`);
+            }
+
+            await github.rest.reactions.createForIssueComment({
+              ...context.repo,
+              comment_id: context.payload.comment.id,
+              content: 'eyes',
+            });
+            core.setOutput('environment', environment);
+            core.setOutput('sha', pr.head.sha);
+            core.info(`Will deploy ${pr.head.sha} to ${environment}`);
+
+  deploy:
+    needs: parse
+    runs-on: ubuntu-latest
+    environment: ${{ needs.parse.outputs.environment }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.parse.outputs.sha }}
+          persist-credentials: false
+
+      - name: Deploy
+        env:
+          TARGET: ${{ needs.parse.outputs.environment }}
+          SHA: ${{ needs.parse.outputs.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$SHA" || { echo "::error::checked out the wrong commit"; exit 1; }
+          echo "Deploying $SHA to $TARGET"
+
+  report:
+    needs: [parse, deploy]
+    if: always() && needs.parse.result != 'skipped'
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+    steps:
+      - uses: actions/github-script@v9
+        env:
+          PARSE: ${{ needs.parse.result }}
+          RESULT: ${{ needs.deploy.result }}
+          TARGET: ${{ needs.parse.outputs.environment }}
+        with:
+          script: |
+            const { PARSE, RESULT, TARGET } = process.env;
+            const ok = RESULT === 'success';
+            const what = PARSE === 'success' ? `**${RESULT}**` : '**command rejected**';
+            const url = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            await github.rest.issues.createComment({
+              ...context.repo,
+              issue_number: context.issue.number,
+              body: `${ok ? '✅' : '❌'} Deploy to \`${TARGET || 'n/a'}\` — ${what}\n\n[Workflow run](${url})`,
+            });
